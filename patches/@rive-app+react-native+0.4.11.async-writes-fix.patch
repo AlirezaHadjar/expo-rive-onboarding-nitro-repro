@@ -1,0 +1,835 @@
+diff --git a/ios/BaseHybridViewModelProperty.swift b/ios/BaseHybridViewModelProperty.swift
+index afc3a15..3a29257 100644
+--- a/ios/BaseHybridViewModelProperty.swift
++++ b/ios/BaseHybridViewModelProperty.swift
+@@ -1,6 +1,23 @@
+ import Foundation
+ import RiveRuntime
+ 
++// rive-runtime is single-threaded: RiveView's CADisplayLink advances state machines on the
++// main thread, while Nitro invokes these hybrids synchronously on the JS thread. Unserialized
++// JS-thread mutation during advance corrupts the data-bind graph (EXC_BAD_ACCESS in
++// rive::DataBindContainer::updateDataBinds), so every rive access must hop to main.
++@inline(__always)
++func riveMainSync<T>(_ work: () throws -> T) rethrows -> T {
++  if Thread.isMainThread { return try work() }
++  return try DispatchQueue.main.sync(execute: work)
++}
++
++// Writes don't need a result, so they enqueue instead of blocking the JS thread. The main
++// queue is serial FIFO, so a riveMainSync read issued after an enqueued write still sees it.
++@inline(__always)
++func riveMainAsyncWrite(_ work: @escaping () -> Void) {
++  if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
++}
++
+ /// Protocol for Rive property types that support listener management
+ protocol RivePropertyWithListeners: AnyObject {
+   associatedtype ListenerValueType
+@@ -80,19 +97,21 @@ class PropertyListenerHelper<PropertyType: RivePropertyWithListeners> {
+     guard let property = property else {
+       return {}
+     }
+-    let id = property.addListener(callback)
++    let id = riveMainSync { property.addListener(callback) }
+     listenerIds.append(id)
+     return { [weak self, weak property] in
+       guard let property = property else { return }
+-      property.removeListener(id)
++      riveMainSync { property.removeListener(id) }
+       self?.listenerIds.removeAll { $0 == id }
+     }
+   }
+ 
+   func removeListeners() throws {
+     guard let property = property else { return }
+-    for id in listenerIds {
+-      property.removeListener(id)
++    riveMainSync {
++      for id in listenerIds {
++        property.removeListener(id)
++      }
+     }
+     listenerIds.removeAll()
+   }
+diff --git a/ios/HybridBindableArtboard.swift b/ios/HybridBindableArtboard.swift
+index 3fdb620..755168f 100644
+--- a/ios/HybridBindableArtboard.swift
++++ b/ios/HybridBindableArtboard.swift
+@@ -14,7 +14,7 @@ class HybridBindableArtboard: HybridBindableArtboardSpec {
+       RCTLogError("[BindableArtboard] has been disposed")
+       return ""
+     }
+-    return artboard.name
++    return riveMainSync { artboard.name }
+   }
+ 
+   func dispose() {
+diff --git a/ios/HybridRiveFile.swift b/ios/HybridRiveFile.swift
+index 11b5a5f..c80bdaa 100644
+--- a/ios/HybridRiveFile.swift
++++ b/ios/HybridRiveFile.swift
+@@ -32,55 +32,57 @@ class HybridRiveFile: HybridRiveFileSpec, RiveViewSource {
+   }
+   
+   var viewModelCount: Double? {
+-    guard let count = riveFile?.viewModelCount else { return nil }
++    guard let count = riveMainSync({ riveFile?.viewModelCount }) else { return nil }
+     return Double(count)
+   }
+-  
++
+   func viewModelByIndex(index: Double) throws -> (any HybridViewModelSpec)? {
+     guard index >= 0 else { return nil }
+-    guard let vm = riveFile?.viewModel(at: UInt(index)) else { return nil }
++    guard let vm = riveMainSync({ riveFile?.viewModel(at: UInt(index)) }) else { return nil }
+     return HybridViewModel(viewModel: vm)
+   }
+-  
++
+   func viewModelByName(name: String) throws -> (any HybridViewModelSpec)? {
+-    guard let vm = riveFile?.viewModelNamed(name) else { return nil }
++    guard let vm = riveMainSync({ riveFile?.viewModelNamed(name) }) else { return nil }
+     return HybridViewModel(viewModel: vm)
+   }
+   
+   func defaultArtboardViewModel(artboardBy: ArtboardBy?) throws -> (any HybridViewModelSpec)? {
+-    guard let file = riveFile else { return nil }
+-    let artboard: RiveArtboard?
+-
+-    if let artboardBy = artboardBy {
+-      switch artboardBy.type {
+-      case .index:
+-        guard let index = artboardBy.index else { return nil }
+-        artboard = try? file.artboard(from: Int(index))
+-      case .name:
+-        guard let name = artboardBy.name else { return nil }
+-        artboard = try? file.artboard(fromName: name)
+-      default:
+-        artboard = nil
++    guard let vm = riveMainSync({ () -> RiveDataBindingViewModel? in
++      guard let file = riveFile else { return nil }
++      let artboard: RiveArtboard?
++
++      if let artboardBy = artboardBy {
++        switch artboardBy.type {
++        case .index:
++          guard let index = artboardBy.index else { return nil }
++          artboard = try? file.artboard(from: Int(index))
++        case .name:
++          guard let name = artboardBy.name else { return nil }
++          artboard = try? file.artboard(fromName: name)
++        default:
++          artboard = nil
++        }
++      } else {
++        artboard = try? file.artboard()
+       }
+-    } else {
+-      artboard = try? file.artboard()
+-    }
+-    
+-    guard let artboard = artboard,
+-          let vm = file.defaultViewModel(for: artboard) else { return nil }
++
++      guard let artboard = artboard else { return nil }
++      return file.defaultViewModel(for: artboard)
++    }) else { return nil }
+     return HybridViewModel(viewModel: vm)
+   }
+-  
++
+   var artboardCount: Double {
+-    Double(riveFile?.artboardNames().count ?? 0)
++    riveMainSync { Double(riveFile?.artboardNames().count ?? 0) }
+   }
+ 
+   var artboardNames: [String] {
+-    riveFile?.artboardNames() ?? []
++    riveMainSync { riveFile?.artboardNames() ?? [] }
+   }
+ 
+   func getBindableArtboard(name: String) throws -> any HybridBindableArtboardSpec {
+-    guard let bindable = try riveFile?.bindableArtboard(withName: name) else {
++    guard let bindable = try riveMainSync({ try riveFile?.bindableArtboard(withName: name) }) else {
+       throw NSError(
+         domain: "RiveError",
+         code: 0,
+@@ -92,15 +94,17 @@ class HybridRiveFile: HybridRiveFileSpec, RiveViewSource {
+ 
+   func getViewModelNamesAsync() throws -> Promise<[String]> {
+     return Promise.async {
+-      guard let file = self.riveFile else { return [] }
+-      let count = file.viewModelCount
+-      var names: [String] = []
+-      for i in 0..<count {
+-        if let vm = file.viewModel(at: UInt(i)) {
+-          names.append(vm.name)
++      riveMainSync {
++        guard let file = self.riveFile else { return [] }
++        let count = file.viewModelCount
++        var names: [String] = []
++        for i in 0..<count {
++          if let vm = file.viewModel(at: UInt(i)) {
++            names.append(vm.name)
++          }
+         }
++        return names
+       }
+-      return names
+     }
+   }
+ 
+diff --git a/ios/HybridRiveView.swift b/ios/HybridRiveView.swift
+index b8c470a..35ece92 100644
+--- a/ios/HybridRiveView.swift
++++ b/ios/HybridRiveView.swift
+@@ -85,7 +85,7 @@ class HybridRiveView: HybridRiveViewSpec {
+   }
+   
+   func playIfNeeded() {
+-    try? self.getRiveView().playIfNeeded()
++    riveMainSync { try? self.getRiveView().playIfNeeded() }
+   }
+ 
+   // MARK: View Props
+@@ -117,46 +117,48 @@ class HybridRiveView: HybridRiveViewSpec {
+   func bindViewModelInstance(viewModelInstance: (any HybridViewModelInstanceSpec)) throws {
+     guard let viewModelInstance = (viewModelInstance as? HybridViewModelInstance)?.viewModelInstance
+     else { return }
+-    try getRiveView().bindViewModelInstance(viewModelInstance: viewModelInstance)
++    try riveMainSync { try getRiveView().bindViewModelInstance(viewModelInstance: viewModelInstance) }
+   }
+ 
+   func getViewModelInstance() throws -> (any HybridViewModelInstanceSpec)? {
+-    guard let viewModelInstance = try getRiveView().getViewModelInstance() else { return nil }
++    guard let viewModelInstance = try riveMainSync({ try getRiveView().getViewModelInstance() }) else { return nil }
+     return HybridViewModelInstance(viewModelInstance: viewModelInstance)
+   }
+ 
+   func onEventListener(onEvent: @escaping (UnifiedRiveEvent) -> Void) throws {
+-    try getRiveView().addEventListener(onEvent)
++    try riveMainSync { try getRiveView().addEventListener(onEvent) }
+   }
+ 
+-  func removeEventListeners() throws { try getRiveView().removeEventListeners() }
++  func removeEventListeners() throws {
++    try riveMainSync { try getRiveView().removeEventListeners() }
++  }
+ 
+   func setNumberInputValue(name: String, value: Double, path: String?) throws {
+-    try getRiveView().setNumberInputValue(name: name, value: Float(value), path: path)
++    try riveMainSync { try getRiveView().setNumberInputValue(name: name, value: Float(value), path: path) }
+   }
+ 
+   func getNumberInputValue(name: String, path: String?) throws -> Double {
+-    return try Double(getRiveView().getNumberInputValue(name: name, path: path))
++    return try riveMainSync { try Double(getRiveView().getNumberInputValue(name: name, path: path)) }
+   }
+ 
+   func setBooleanInputValue(name: String, value: Bool, path: String?) throws {
+-    try getRiveView().setBooleanInputValue(name: name, value: value, path: path)
++    try riveMainSync { try getRiveView().setBooleanInputValue(name: name, value: value, path: path) }
+   }
+ 
+   func getBooleanInputValue(name: String, path: String?) throws -> Bool {
+-    return try getRiveView().getBooleanInputValue(name: name, path: path)
++    return try riveMainSync { try getRiveView().getBooleanInputValue(name: name, path: path) }
+   }
+ 
+   func triggerInput(name: String, path: String?) throws {
+-    try getRiveView().triggerInput(name: name, path: path)
++    try riveMainSync { try getRiveView().triggerInput(name: name, path: path) }
+   }
+ 
+   func setTextRunValue(name: String, value: String, path: String?) throws {
+-    try getRiveView().setTextRunValue(name: name, value: value, path: path)
++    try riveMainSync { try getRiveView().setTextRunValue(name: name, value: value, path: path) }
+   }
+ 
+   func getTextRunValue(name: String, path: String?) throws -> String {
+-    return try getRiveView().getTextRunValue(name: name, path: path)
++    return try riveMainSync { try getRiveView().getTextRunValue(name: name, path: path) }
+   }
+ 
+   // MARK: Views
+diff --git a/ios/HybridViewModel.swift b/ios/HybridViewModel.swift
+index bc5e2d1..8263714 100644
+--- a/ios/HybridViewModel.swift
++++ b/ios/HybridViewModel.swift
+@@ -3,41 +3,35 @@ import RiveRuntime
+ 
+ class HybridViewModel: HybridViewModelSpec {
+   let viewModel: RiveDataBindingViewModel?
+-  
++
+   init(viewModel: RiveDataBindingViewModel) {
+     self.viewModel = viewModel
+   }
+ 
+-  var propertyCount: Double { Double(viewModel?.propertyCount ?? 0) }
+-  
+-  var instanceCount: Double { Double(viewModel?.instanceCount ?? 0) }
+-  
+-  var modelName: String { viewModel?.name ?? "" }
+-  
++  var propertyCount: Double { riveMainSync { Double(viewModel?.propertyCount ?? 0) } }
++
++  var instanceCount: Double { riveMainSync { Double(viewModel?.instanceCount ?? 0) } }
++
++  var modelName: String { riveMainSync { viewModel?.name ?? "" } }
++
+   func createInstanceByIndex(index: Double) throws -> (any HybridViewModelInstanceSpec)? {
+     guard index >= 0 else { return nil }
+-    guard let viewModel = viewModel,
+-          let vmi = viewModel.createInstance(fromIndex: UInt(index)) else { return nil }
++    guard let vmi = riveMainSync({ viewModel?.createInstance(fromIndex: UInt(index)) }) else { return nil }
+     return HybridViewModelInstance(viewModelInstance: vmi)
+   }
+-  
++
+   func createInstanceByName(name: String) throws -> (any HybridViewModelInstanceSpec)? {
+-    guard let viewModel = viewModel,
+-          let vmi = viewModel.createInstance(fromName: name) else { return nil }
++    guard let vmi = riveMainSync({ viewModel?.createInstance(fromName: name) }) else { return nil }
+     return HybridViewModelInstance(viewModelInstance: vmi)
+   }
+-  
++
+   func createDefaultInstance() throws -> (any HybridViewModelInstanceSpec)? {
+-    guard let viewModel = viewModel,
+-          let vmi = viewModel.createDefaultInstance() else {
+-      return nil
+-    }
++    guard let vmi = riveMainSync({ viewModel?.createDefaultInstance() }) else { return nil }
+     return HybridViewModelInstance(viewModelInstance: vmi)
+   }
+-  
++
+   func createInstance() throws -> (any HybridViewModelInstanceSpec)? {
+-    guard let viewModel = viewModel,
+-          let vmi = viewModel.createInstance() else { return nil }
++    guard let vmi = riveMainSync({ viewModel?.createInstance() }) else { return nil }
+     return HybridViewModelInstance(viewModelInstance: vmi)
+   }
+ 
+diff --git a/ios/HybridViewModelArtboardProperty.swift b/ios/HybridViewModelArtboardProperty.swift
+index c57ff8b..5f3c1f9 100644
+--- a/ios/HybridViewModelArtboardProperty.swift
++++ b/ios/HybridViewModelArtboardProperty.swift
+@@ -2,17 +2,21 @@ import RiveRuntime
+ 
+ class HybridViewModelArtboardProperty: HybridViewModelArtboardPropertySpec {
+   private let property: ArtboardPropertyType
++  private let owner: AnyObject?
+ 
+-  init(property: ArtboardPropertyType) {
++  init(property: ArtboardPropertyType, owner: AnyObject? = nil) {
+     self.property = property
++    self.owner = owner
+     super.init()
+   }
+ 
+   func set(artboard: (any HybridBindableArtboardSpec)?) throws {
+-    if let hybridArtboard = artboard as? HybridBindableArtboard {
+-      property.setValue(hybridArtboard.bindableArtboard)
+-    } else {
+-      property.setValue(nil)
++    riveMainAsyncWrite { [self] in
++      if let hybridArtboard = artboard as? HybridBindableArtboard {
++        property.setValue(hybridArtboard.bindableArtboard)
++      } else {
++        property.setValue(nil)
++      }
+     }
+   }
+ }
+diff --git a/ios/HybridViewModelBooleanProperty.swift b/ios/HybridViewModelBooleanProperty.swift
+index ed5864b..5ff6634 100644
+--- a/ios/HybridViewModelBooleanProperty.swift
++++ b/ios/HybridViewModelBooleanProperty.swift
+@@ -3,27 +3,29 @@ import RiveRuntime
+ 
+ class HybridViewModelBooleanProperty: HybridViewModelBooleanPropertySpec, ValuedPropertyProtocol {
+   var property: BooleanPropertyType!
++  private let owner: AnyObject?
+   lazy var helper = PropertyListenerHelper(property: property!)
+-  
+-  init(property: BooleanPropertyType) {
++
++  init(property: BooleanPropertyType, owner: AnyObject? = nil) {
+     self.property = property
++    self.owner = owner
+     super.init()
+   }
+ 
+   var value: Bool {
+     get {
+-      return property.value
++      return riveMainSync { property.value }
+     }
+     set {
+-      property.value = newValue
++      riveMainAsyncWrite { [self] in property.value = newValue }
+     }
+   }
+ 
+   func getValueAsync() throws -> Promise<Bool> {
+-    return Promise.async { self.property.value }
++    return Promise.async { riveMainSync { self.property.value } }
+   }
+ 
+   func set(value: Bool) throws {
+-    property.value = value
++    riveMainAsyncWrite { [self] in property.value = value }
+   }
+ }
+diff --git a/ios/HybridViewModelColorProperty.swift b/ios/HybridViewModelColorProperty.swift
+index 9769dde..08816f6 100644
+--- a/ios/HybridViewModelColorProperty.swift
++++ b/ios/HybridViewModelColorProperty.swift
+@@ -3,28 +3,30 @@ import RiveRuntime
+ 
+ class HybridViewModelColorProperty: HybridViewModelColorPropertySpec, ValuedPropertyProtocol {
+   var property: ColorPropertyType!
++  private let owner: AnyObject?
+   lazy var helper = PropertyListenerHelper(property: property!)
+-  
+-  init(property: ColorPropertyType) {
++
++  init(property: ColorPropertyType, owner: AnyObject? = nil) {
+     self.property = property
++    self.owner = owner
+     super.init()
+   }
+ 
+   var value: Double {
+     get {
+-      return property.value.toHexDouble()
++      return riveMainSync { property.value.toHexDouble() }
+     }
+     set {
+-      property.value = UIColor(argb: Int(newValue))
++      riveMainAsyncWrite { [self] in property.value = UIColor(argb: Int(newValue)) }
+     }
+   }
+-  
++
+   func getValueAsync() throws -> Promise<Double> {
+-    return Promise.async { self.property.value.toHexDouble() }
++    return Promise.async { riveMainSync { self.property.value.toHexDouble() } }
+   }
+ 
+   func set(value: Double) throws {
+-    property.value = UIColor(argb: Int(value))
++    riveMainAsyncWrite { [self] in property.value = UIColor(argb: Int(value)) }
+   }
+ 
+   func addListener(onChanged: @escaping (Double) -> Void) throws -> () -> Void {
+@@ -40,23 +42,23 @@ extension UIColor {
+     let red   = CGFloat((argb >> 16) & 0xFF) / 255.0
+     let green = CGFloat((argb >> 8) & 0xFF) / 255.0
+     let blue  = CGFloat(argb & 0xFF) / 255.0
+-    
++
+     self.init(red: red, green: green, blue: blue, alpha: alpha)
+   }
+-  
++
+   func toHexDouble() -> Double {
+     var red: CGFloat = 0
+     var green: CGFloat = 0
+     var blue: CGFloat = 0
+     var alpha: CGFloat = 0
+-    
++
+     self.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+-    
++
+     let r = UInt32(red * 255)
+     let g = UInt32(green * 255)
+     let b = UInt32(blue * 255)
+     let a = UInt32(alpha * 255)
+-    
++
+     return Double((a << 24) | (r << 16) | (g << 8) | b)
+   }
+ }
+diff --git a/ios/HybridViewModelEnumProperty.swift b/ios/HybridViewModelEnumProperty.swift
+index e322356..886ce03 100644
+--- a/ios/HybridViewModelEnumProperty.swift
++++ b/ios/HybridViewModelEnumProperty.swift
+@@ -3,27 +3,29 @@ import RiveRuntime
+ 
+ class HybridViewModelEnumProperty: HybridViewModelEnumPropertySpec, ValuedPropertyProtocol {
+   var property: EnumPropertyType!
++  private let owner: AnyObject?
+   lazy var helper = PropertyListenerHelper(property: property!)
+-  
+-  init(property: EnumPropertyType) {
++
++  init(property: EnumPropertyType, owner: AnyObject? = nil) {
+     self.property = property
++    self.owner = owner
+     super.init()
+   }
+ 
+   var value: String {
+     get {
+-      return property.value
++      return riveMainSync { property.value }
+     }
+     set {
+-      property.value = newValue
++      riveMainAsyncWrite { [self] in property.value = newValue }
+     }
+   }
+ 
+   func getValueAsync() throws -> Promise<String> {
+-    return Promise.async { self.property.value }
++    return Promise.async { riveMainSync { self.property.value } }
+   }
+ 
+   func set(value: String) throws {
+-    property.value = value
++    riveMainAsyncWrite { [self] in property.value = value }
+   }
+ }
+diff --git a/ios/HybridViewModelImageProperty.swift b/ios/HybridViewModelImageProperty.swift
+index 7140891..43a634f 100644
+--- a/ios/HybridViewModelImageProperty.swift
++++ b/ios/HybridViewModelImageProperty.swift
+@@ -2,14 +2,16 @@ import RiveRuntime
+ 
+ class HybridViewModelImageProperty: HybridViewModelImagePropertySpec, ValuedPropertyProtocol {
+   var property: ImagePropertyType!
++  private let owner: AnyObject?
+   lazy var helper = PropertyListenerHelper(property: property!)
+ 
+   func addListener(onChanged: @escaping () -> Void) throws -> () -> Void {
+     return helper.addListener { _ in onChanged() }
+   }
+ 
+-  init(property: ImagePropertyType) {
++  init(property: ImagePropertyType, owner: AnyObject? = nil) {
+     self.property = property
++    self.owner = owner
+     super.init()
+   }
+ 
+@@ -18,14 +20,17 @@ class HybridViewModelImageProperty: HybridViewModelImagePropertySpec, ValuedProp
+   /// This is invoked automatically during hybrid module construction.
+   /// Internally we always use `init(property:)`
+   override init() {
++    self.owner = nil
+     super.init()
+   }
+ 
+   func set(image: HybridRiveImageSpec?) throws {
+-    if let hybridImage = image as? HybridRiveImage {
+-      property.setValue(hybridImage.renderImage)
+-    } else {
+-      property.setValue(nil)
++    riveMainAsyncWrite { [self] in
++      if let hybridImage = image as? HybridRiveImage {
++        property.setValue(hybridImage.renderImage)
++      } else {
++        property.setValue(nil)
++      }
+     }
+   }
+ }
+diff --git a/ios/HybridViewModelInstance.swift b/ios/HybridViewModelInstance.swift
+index 9a8ca3d..d4bca3c 100644
+--- a/ios/HybridViewModelInstance.swift
++++ b/ios/HybridViewModelInstance.swift
+@@ -3,60 +3,60 @@ import RiveRuntime
+ 
+ class HybridViewModelInstance: HybridViewModelInstanceSpec {
+   let viewModelInstance: RiveDataBindingViewModel.Instance?
+-  
++
+   init(viewModelInstance: RiveDataBindingViewModel.Instance) {
+     self.viewModelInstance = viewModelInstance
+   }
+ 
+-  var instanceName: String { viewModelInstance?.name ?? "" }
+-  
++  var instanceName: String { riveMainSync { viewModelInstance?.name ?? "" } }
++
+   func numberProperty(path: String) throws -> (any HybridViewModelNumberPropertySpec)? {
+-    guard let property = viewModelInstance?.numberProperty(fromPath: path) else { return nil }
+-    return HybridViewModelNumberProperty(property: property)
++    guard let property = riveMainSync({ viewModelInstance?.numberProperty(fromPath: path) }) else { return nil }
++    return HybridViewModelNumberProperty(property: property, owner: viewModelInstance)
+   }
+-  
++
+   func stringProperty(path: String) throws -> (any HybridViewModelStringPropertySpec)? {
+-    guard let property = viewModelInstance?.stringProperty(fromPath: path) else { return nil }
+-    return HybridViewModelStringProperty(property: property)
++    guard let property = riveMainSync({ viewModelInstance?.stringProperty(fromPath: path) }) else { return nil }
++    return HybridViewModelStringProperty(property: property, owner: viewModelInstance)
+   }
+-  
++
+   func booleanProperty(path: String) throws -> (any HybridViewModelBooleanPropertySpec)? {
+-    guard let property = viewModelInstance?.booleanProperty(fromPath: path) else { return nil }
+-    return HybridViewModelBooleanProperty(property: property)
++    guard let property = riveMainSync({ viewModelInstance?.booleanProperty(fromPath: path) }) else { return nil }
++    return HybridViewModelBooleanProperty(property: property, owner: viewModelInstance)
+   }
+-  
++
+   func colorProperty(path: String) throws -> (any HybridViewModelColorPropertySpec)? {
+-    guard let property = viewModelInstance?.colorProperty(fromPath: path) else { return nil }
+-    return HybridViewModelColorProperty(property: property)
++    guard let property = riveMainSync({ viewModelInstance?.colorProperty(fromPath: path) }) else { return nil }
++    return HybridViewModelColorProperty(property: property, owner: viewModelInstance)
+   }
+-  
++
+   func enumProperty(path: String) throws -> (any HybridViewModelEnumPropertySpec)? {
+-    guard let property = viewModelInstance?.enumProperty(fromPath: path) else { return nil }
+-    return HybridViewModelEnumProperty(property: property)
++    guard let property = riveMainSync({ viewModelInstance?.enumProperty(fromPath: path) }) else { return nil }
++    return HybridViewModelEnumProperty(property: property, owner: viewModelInstance)
+   }
+-  
++
+   func triggerProperty(path: String) throws -> (any HybridViewModelTriggerPropertySpec)? {
+-    guard let property = viewModelInstance?.triggerProperty(fromPath: path) else { return nil }
+-    return HybridViewModelTriggerProperty(property: property)
++    guard let property = riveMainSync({ viewModelInstance?.triggerProperty(fromPath: path) }) else { return nil }
++    return HybridViewModelTriggerProperty(property: property, owner: viewModelInstance)
+   }
+ 
+   func imageProperty(path: String) throws -> (any HybridViewModelImagePropertySpec)? {
+-    guard let property = viewModelInstance?.imageProperty(fromPath: path) else { return nil }
+-    return HybridViewModelImageProperty(property: property)
++    guard let property = riveMainSync({ viewModelInstance?.imageProperty(fromPath: path) }) else { return nil }
++    return HybridViewModelImageProperty(property: property, owner: viewModelInstance)
+   }
+ 
+   func listProperty(path: String) throws -> (any HybridViewModelListPropertySpec)? {
+-    guard let property = viewModelInstance?.listProperty(fromPath: path) else { return nil }
+-    return HybridViewModelListProperty(property: property)
++    guard let property = riveMainSync({ viewModelInstance?.listProperty(fromPath: path) }) else { return nil }
++    return HybridViewModelListProperty(property: property, owner: viewModelInstance)
+   }
+ 
+   func artboardProperty(path: String) throws -> (any HybridViewModelArtboardPropertySpec)? {
+-    guard let property = viewModelInstance?.artboardProperty(fromPath: path) else { return nil }
+-    return HybridViewModelArtboardProperty(property: property)
++    guard let property = riveMainSync({ viewModelInstance?.artboardProperty(fromPath: path) }) else { return nil }
++    return HybridViewModelArtboardProperty(property: property, owner: viewModelInstance)
+   }
+ 
+   func viewModel(path: String) throws -> (any HybridViewModelInstanceSpec)? {
+-    guard let instance = viewModelInstance?.viewModelInstanceProperty(fromPath: path) else { return nil }
++    guard let instance = riveMainSync({ viewModelInstance?.viewModelInstanceProperty(fromPath: path) }) else { return nil }
+     return HybridViewModelInstance(viewModelInstance: instance)
+   }
+ 
+@@ -65,7 +65,7 @@ class HybridViewModelInstance: HybridViewModelInstanceSpec {
+           let nativeInstance = hybridInstance.viewModelInstance else {
+       throw RuntimeError.error(withMessage: "Invalid ViewModelInstance provided to replaceViewModel")
+     }
+-    let success = viewModelInstance?.setViewModelInstanceProperty(fromPath: path, to: nativeInstance) ?? false
++    let success = riveMainSync { viewModelInstance?.setViewModelInstanceProperty(fromPath: path, to: nativeInstance) ?? false }
+     if !success {
+       throw RuntimeError.error(withMessage: "Failed to replace ViewModel at path: \(path)")
+     }
+diff --git a/ios/HybridViewModelListProperty.swift b/ios/HybridViewModelListProperty.swift
+index 13a7995..376476d 100644
+--- a/ios/HybridViewModelListProperty.swift
++++ b/ios/HybridViewModelListProperty.swift
+@@ -3,19 +3,21 @@ import RiveRuntime
+ 
+ class HybridViewModelListProperty: HybridViewModelListPropertySpec, ValuedPropertyProtocol {
+   var property: ListPropertyType!
++  private let owner: AnyObject?
+   lazy var helper = PropertyListenerHelper(property: property!)
+ 
+-  init(property: ListPropertyType) {
++  init(property: ListPropertyType, owner: AnyObject? = nil) {
+     self.property = property
++    self.owner = owner
+     super.init()
+   }
+ 
+   var length: Double {
+-    Double(property.count)
++    riveMainSync { Double(property.count) }
+   }
+ 
+   func getInstanceAt(index: Double) throws -> (any HybridViewModelInstanceSpec)? {
+-    guard let instance = property.instance(at: Int32(index)) else { return nil }
++    guard let instance = riveMainSync({ property.instance(at: Int32(index)) }) else { return nil }
+     return HybridViewModelInstance(viewModelInstance: instance)
+   }
+ 
+@@ -30,31 +32,33 @@ class HybridViewModelListProperty: HybridViewModelListPropertySpec, ValuedProper
+ 
+   func addInstance(instance: any HybridViewModelInstanceSpec) throws {
+     let viewModelInstance = try requireViewModelInstance(instance)
+-    property.append(viewModelInstance)
++    riveMainSync { property.append(viewModelInstance) }
+   }
+ 
+   func addInstanceAt(instance: any HybridViewModelInstanceSpec, index: Double) throws -> Bool {
+     let viewModelInstance = try requireViewModelInstance(instance)
+-    return property.insert(viewModelInstance, at: Int32(index))
++    return riveMainSync { property.insert(viewModelInstance, at: Int32(index)) }
+   }
+ 
+   func removeInstance(instance: any HybridViewModelInstanceSpec) throws {
+     let viewModelInstance = try requireViewModelInstance(instance)
+-    property.remove(viewModelInstance)
++    riveMainSync { property.remove(viewModelInstance) }
+   }
+ 
+   func removeInstanceAt(index: Double) throws {
+-    property.remove(at: Int32(index))
++    riveMainSync { property.remove(at: Int32(index)) }
+   }
+ 
+   func swap(index1: Double, index2: Double) throws -> Bool {
+-    let idx1 = UInt32(index1)
+-    let idx2 = UInt32(index2)
+-    guard idx1 < property.count && idx2 < property.count else {
+-      return false
++    return riveMainSync {
++      let idx1 = UInt32(index1)
++      let idx2 = UInt32(index2)
++      guard idx1 < property.count && idx2 < property.count else {
++        return false
++      }
++      property.swap(at: idx1, with: idx2)
++      return true
+     }
+-    property.swap(at: idx1, with: idx2)
+-    return true
+   }
+ 
+   func getLengthAsync() throws -> Promise<Double> {
+diff --git a/ios/HybridViewModelNumberProperty.swift b/ios/HybridViewModelNumberProperty.swift
+index 6323fcf..35b257c 100644
+--- a/ios/HybridViewModelNumberProperty.swift
++++ b/ios/HybridViewModelNumberProperty.swift
+@@ -3,28 +3,32 @@ import RiveRuntime
+ 
+ class HybridViewModelNumberProperty: HybridViewModelNumberPropertySpec, ValuedPropertyProtocol {
+   var property: NumberPropertyType!
++  // The ObjC property wraps a raw C++ pointer owned by the instance runtime; retain the
++  // owning instance so a JS-retained property can never outlive its backing memory.
++  private let owner: AnyObject?
+   lazy var helper = PropertyListenerHelper(property: property!)
+ 
+-  init(property: NumberPropertyType) {
++  init(property: NumberPropertyType, owner: AnyObject? = nil) {
+     self.property = property
++    self.owner = owner
+     super.init()
+   }
+ 
+   var value: Double {
+     get {
+-      return Double(property.value)
++      return riveMainSync { Double(property.value) }
+     }
+     set {
+-      property.value = Float(newValue)
++      riveMainAsyncWrite { [self] in property.value = Float(newValue) }
+     }
+   }
+ 
+   func getValueAsync() throws -> Promise<Double> {
+-    return Promise.async { Double(self.property.value) }
++    return Promise.async { riveMainSync { Double(self.property.value) } }
+   }
+ 
+   func set(value: Double) throws {
+-    property.value = Float(value)
++    riveMainAsyncWrite { [self] in property.value = Float(value) }
+   }
+ 
+   func addListener(onChanged: @escaping (Double) -> Void) throws -> () -> Void {
+diff --git a/ios/HybridViewModelStringProperty.swift b/ios/HybridViewModelStringProperty.swift
+index 09ec527..f55e9fd 100644
+--- a/ios/HybridViewModelStringProperty.swift
++++ b/ios/HybridViewModelStringProperty.swift
+@@ -3,27 +3,29 @@ import RiveRuntime
+ 
+ class HybridViewModelStringProperty: HybridViewModelStringPropertySpec, ValuedPropertyProtocol {
+   var property: StringPropertyType!
++  private let owner: AnyObject?
+   lazy var helper = PropertyListenerHelper(property: property!)
+-  
+-  init(property: StringPropertyType) {
++
++  init(property: StringPropertyType, owner: AnyObject? = nil) {
+     self.property = property
++    self.owner = owner
+     super.init()
+   }
+ 
+   var value: String {
+     get {
+-      return property.value
++      return riveMainSync { property.value }
+     }
+     set {
+-      property.value = newValue
++      riveMainAsyncWrite { [self] in property.value = newValue }
+     }
+   }
+ 
+   func getValueAsync() throws -> Promise<String> {
+-    return Promise.async { self.property.value }
++    return Promise.async { riveMainSync { self.property.value } }
+   }
+ 
+   func set(value: String) throws {
+-    property.value = value
++    riveMainAsyncWrite { [self] in property.value = value }
+   }
+ }
+diff --git a/ios/HybridViewModelTriggerProperty.swift b/ios/HybridViewModelTriggerProperty.swift
+index 5de8991..c9df6b6 100644
+--- a/ios/HybridViewModelTriggerProperty.swift
++++ b/ios/HybridViewModelTriggerProperty.swift
+@@ -3,16 +3,18 @@ import RiveRuntime
+ 
+ class HybridViewModelTriggerProperty: HybridViewModelTriggerPropertySpec, ValuedPropertyProtocol {
+   internal var property: TriggerPropertyType!
++  private let owner: AnyObject?
+   lazy var helper = PropertyListenerHelper(property: property!)
+   private var listenerIds: [UUID] = []
+ 
+-  init(property: TriggerPropertyType) {
++  init(property: TriggerPropertyType, owner: AnyObject? = nil) {
+     self.property = property
++    self.owner = owner
+     super.init()
+   }
+ 
+   func trigger() {
+-    property.trigger()
++    riveMainAsyncWrite { [self] in property.trigger() }
+   }
+ 
+   func addListener(onChanged: @escaping () -> Void) throws -> () -> Void {
+diff --git a/ios/RiveReactNativeView.swift b/ios/RiveReactNativeView.swift
+index 324688f..1818f7a 100644
+--- a/ios/RiveReactNativeView.swift
++++ b/ios/RiveReactNativeView.swift
+@@ -142,7 +142,7 @@ class RiveReactNativeView: UIView, RiveStateMachineDelegate {
+   
+   func playIfNeeded() {
+     if let baseViewModel = baseViewModel, (baseViewModel.isPlaying == false) {
+-      Task {
++      riveMainSync {
+         baseViewModel.play()
+       }
+     }

@@ -1,0 +1,15 @@
+{
+  "uiViewClassName": "NitroStressView",
+  "supportsRawText": false,
+  "bubblingEventTypes": {},
+  "directEventTypes": {},
+  "validAttributes": {
+    "value": true,
+    "label": true,
+    "color": true,
+    "payload": true,
+    "tickCallback": true,
+    "shouldAnimate": true,
+    "hybridRef": true
+  }
+}

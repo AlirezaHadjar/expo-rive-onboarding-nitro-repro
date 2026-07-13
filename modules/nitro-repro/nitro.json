@@ -1,0 +1,33 @@
+{
+  "cxxNamespace": ["nitrorepro"],
+  "ios": {
+    "iosModuleName": "NitroRepro"
+  },
+  "android": {
+    "androidNamespace": ["nitrorepro"],
+    "androidCxxLibName": "nitrorepro"
+  },
+  "autolinking": {
+    "NitroRepro": {
+      "ios": {
+        "language": "swift",
+        "implementationClassName": "NitroRepro"
+      },
+      "android": {
+        "language": "kotlin",
+        "implementationClassName": "NitroRepro"
+      }
+    },
+    "NitroStressView": {
+      "ios": {
+        "language": "swift",
+        "implementationClassName": "NitroStressView"
+      },
+      "android": {
+        "language": "kotlin",
+        "implementationClassName": "NitroStressView"
+      }
+    }
+  },
+  "ignorePaths": ["node_modules"]
+}
